@@ -11,9 +11,9 @@
 
 //! Errors that can be thrown by the [`Wallet`](crate::wallet::Wallet)
 
-use crate::descriptor::policy::PolicyError;
 use crate::descriptor::{DescriptorError, ExtendedDescriptor};
 use crate::wallet::coin_selection;
+use crate::wallet::tx_builder::MixedTimelockUnits;
 use crate::{KeychainKind, LoadWithPersistError, descriptor};
 use alloc::{
     boxed::Box,
@@ -21,7 +21,7 @@ use alloc::{
 };
 #[cfg(all(bdk_wallet_unstable, feature = "bdk-tx"))]
 use bdk_tx::bdk_coin_select;
-use bitcoin::{Amount, BlockHash, Network, OutPoint, Sequence, Txid, absolute, psbt};
+use bitcoin::{Amount, BlockHash, Network, OutPoint, Sequence, Txid, Weight, absolute, psbt};
 use core::fmt;
 
 /// The error type when loading a [`Wallet`] from a [`ChangeSet`].
@@ -160,11 +160,12 @@ impl core::error::Error for MiniscriptPsbtError {}
 /// Error returned from [`TxBuilder::finish`]
 ///
 /// [`TxBuilder::finish`]: crate::wallet::tx_builder::TxBuilder::finish
+#[non_exhaustive]
 pub enum CreateTxError {
     /// There was a problem with the descriptors passed in
     Descriptor(DescriptorError),
-    /// There was a problem while extracting and manipulating policies
-    Policy(PolicyError),
+    /// The timelock requirements of the keychains use different units.
+    MixedTimelockUnits,
     /// Spending policy is not compatible with this [`KeychainKind`]
     SpendingPolicyRequired(KeychainKind),
     /// Requested invalid transaction version '0'
@@ -199,6 +200,17 @@ pub enum CreateTxError {
     NoUtxosSelected,
     /// Output created is under the dust limit, 546 satoshis
     OutputBelowDustLimit(usize),
+    /// Assembled transaction exceeds [`bitcoin::policy::MAX_STANDARD_TX_WEIGHT`].
+    ///
+    /// The reported `weight` is the estimated signed weight (unsigned transaction plus each
+    /// input's satisfaction weight). Standard mempools reject transactions above this limit,
+    /// so building them is treated as an error.
+    TxWeightLimitExceeded {
+        /// Estimated signed transaction weight.
+        weight: Weight,
+        /// Standardness weight limit that was exceeded.
+        limit: Weight,
+    },
     /// There was an error with coin selection
     CoinSelection(coin_selection::InsufficientFunds),
     /// Cannot build a tx without recipients
@@ -223,7 +235,7 @@ impl fmt::Display for CreateTxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Descriptor(e) => e.fmt(f),
-            Self::Policy(e) => e.fmt(f),
+            Self::MixedTimelockUnits => MixedTimelockUnits.fmt(f),
             CreateTxError::SpendingPolicyRequired(keychain_kind) => {
                 write!(f, "Spending policy required: {keychain_kind}")
             }
@@ -269,6 +281,12 @@ impl fmt::Display for CreateTxError {
             CreateTxError::OutputBelowDustLimit(limit) => {
                 write!(f, "Output below the dust limit: {limit}")
             }
+            CreateTxError::TxWeightLimitExceeded { weight, limit } => {
+                write!(
+                    f,
+                    "Transaction weight {weight} exceeds the standardness limit of {limit}"
+                )
+            }
             CreateTxError::CoinSelection(e) => e.fmt(f),
             CreateTxError::NoRecipients => {
                 write!(f, "Cannot build tx without recipients")
@@ -296,9 +314,9 @@ impl From<descriptor::error::Error> for CreateTxError {
     }
 }
 
-impl From<PolicyError> for CreateTxError {
-    fn from(err: PolicyError) -> Self {
-        CreateTxError::Policy(err)
+impl From<MixedTimelockUnits> for CreateTxError {
+    fn from(_: MixedTimelockUnits) -> Self {
+        CreateTxError::MixedTimelockUnits
     }
 }
 
@@ -387,6 +405,17 @@ pub enum CreatePsbtError {
     /// After coin selection, all outputs fell below the dust threshold and were
     /// dropped to fees.
     AllOutputsBelowDust,
+    /// Assembled transaction exceeds [`bitcoin::policy::MAX_STANDARD_TX_WEIGHT`].
+    ///
+    /// The reported `weight` is the estimated signed weight (unsigned transaction plus each
+    /// input's satisfaction weight). Standard mempools reject transactions above this limit,
+    /// so building them is treated as an error.
+    TxWeightLimitExceeded {
+        /// Estimated signed transaction weight.
+        weight: Weight,
+        /// Standardness weight limit that was exceeded.
+        limit: Weight,
+    },
     /// Non-sufficient funds.
     InsufficientFunds(bdk_coin_select::InsufficientFunds),
     /// In order to use the [`add_global_xpubs`] option, every extended key in the descriptor must
@@ -414,6 +443,12 @@ impl fmt::Display for CreatePsbtError {
             Self::InsufficientFunds(e) => write!(f, "{e}"),
             Self::NoRecipients => write!(f, "no output destinations were configured"),
             Self::AllOutputsBelowDust => write!(f, "all outputs are below the dust threshold",),
+            Self::TxWeightLimitExceeded { weight, limit } => {
+                write!(
+                    f,
+                    "transaction weight {weight} exceeds the standardness limit of {limit}"
+                )
+            }
             Self::MissingKeyOrigin(e) => write!(f, "missing key origin: {e}"),
             Self::Plan(op) => write!(f, "failed to create a plan for txout with outpoint {op}"),
             Self::Psbt(e) => write!(f, "{e}"),

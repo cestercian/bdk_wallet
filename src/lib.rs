@@ -5,7 +5,7 @@
     docsrs,
     doc(html_logo_url = "https://github.com/bitcoindevkit/bdk/raw/master/static/bdk.png")
 )]
-#![cfg_attr(coverage_nightly, feature(coverage_attribute))]
+#![cfg_attr(all(coverage_nightly, test), feature(coverage_attribute))]
 #![no_std]
 #![warn(missing_docs)]
 #![allow(clippy::uninlined_format_args)]
@@ -51,8 +51,6 @@ pub use bdk_chain::rusqlite_impl;
 pub use descriptor::HdKeyPaths;
 pub use descriptor::template;
 pub use psbt::*;
-pub use signer;
-pub use signer::SignOptions;
 pub use tx_builder::*;
 pub use types::*;
 pub use wallet::*;

@@ -40,11 +40,10 @@ use bitcoin::{
     constants::genesis_block,
     psbt,
     secp256k1::Secp256k1,
-    sighash::{EcdsaSighashType, TapSighashType},
     transaction::{self, Version},
 };
 use miniscript::{
-    descriptor::KeyMap,
+    policy::Liftable,
     psbt::{PsbtExt, PsbtInputExt, PsbtInputSatisfier},
 };
 use rand_core::RngCore;
@@ -59,24 +58,21 @@ pub mod locked_outpoints;
 pub mod migration;
 mod params;
 mod persisted;
-pub mod signer;
 pub mod tx_builder;
 pub(crate) mod utils;
 
 use crate::collections::{BTreeMap, HashMap, HashSet};
 use crate::descriptor::{
-    DerivedDescriptor, DescriptorMeta, ExtendedDescriptor, ExtractPolicy, IntoWalletDescriptor,
-    Policy, XKeyUtils, calc_checksum, check_wallet_descriptor, error::Error as DescriptorError,
-    policy::BuildSatisfaction,
+    DerivedDescriptor, DescriptorMeta, ExtendedDescriptor, IntoWalletDescriptor, XKeyUtils,
+    calc_checksum, check_wallet_descriptor, error::Error as DescriptorError,
 };
-use crate::psbt::{PsbtUtils, validated_non_witness_prevout};
+use crate::psbt::PsbtUtils;
 use crate::types::*;
 use crate::wallet::{
     coin_selection::{DefaultCoinSelectionAlgorithm, Excess, InsufficientFunds},
     error::{BuildFeeBumpError, CreateTxError, MiniscriptPsbtError},
-    signer::{SignOptions, SignerError, SignerOrdering, SignersContainer, TransactionSigner},
-    tx_builder::{FeePolicy, TxBuilder, TxParams},
-    utils::{After, Older, SecpCtx, check_nsequence_rbf},
+    tx_builder::{Condition, FeePolicy, TxBuilder, TxParams, timelock_condition},
+    utils::{SecpCtx, check_nsequence_rbf},
 };
 // Unstable bdk-tx imports — only active with --cfg bdk_wallet_unstable and feature = "bdk-tx".
 #[cfg(all(bdk_wallet_unstable, feature = "bdk-tx", feature = "std"))]
@@ -130,12 +126,9 @@ type IndexedTxOut = ((KeychainKind, u32), FullTxOut<ConfirmationBlockTime>);
 /// The `Wallet` descriptor (external) and change descriptor (internal) must not derive the same
 /// script pubkeys. See [`KeychainTxOutIndex::insert_descriptor()`] for more details.
 ///
-/// [`signer`]: crate::signer
 /// [`take_staged`]: Wallet::take_staged
 #[derive(Debug)]
 pub struct Wallet {
-    signers: Arc<SignersContainer>,
-    change_signers: Arc<SignersContainer>,
     chain: LocalChain,
     tx_graph: IndexedTxGraph<ConfirmationBlockTime, KeychainTxOutIndex<KeychainKind>>,
     stage: ChangeSet,
@@ -261,6 +254,9 @@ impl Wallet {
     ///
     /// If you have previously created a wallet, use [`load`](Self::load) instead.
     ///
+    /// The wallet only keeps the public descriptors. Secret keys in the given descriptors are
+    /// discarded.
+    ///
     /// # Synopsis
     ///
     /// ```rust
@@ -345,29 +341,16 @@ impl Wallet {
             .unwrap_or(genesis_block(network).block_hash());
         let (chain, chain_changeset) = LocalChain::from_genesis_hash(genesis_hash);
 
-        let (descriptor, mut descriptor_keymap) = (params.descriptor)(&secp, network_kind)?;
+        let descriptor = (params.descriptor)(&secp, network_kind)?;
         check_wallet_descriptor(&descriptor)?;
-        descriptor_keymap.extend(params.descriptor_keymap);
 
-        let signers = Arc::new(SignersContainer::build(
-            descriptor_keymap,
-            &descriptor,
-            &secp,
-        ));
-
-        let (change_descriptor, change_signers) = match params.change_descriptor {
+        let change_descriptor = match params.change_descriptor {
             Some(make_desc) => {
-                let (change_descriptor, mut internal_keymap) = make_desc(&secp, network_kind)?;
+                let change_descriptor = make_desc(&secp, network_kind)?;
                 check_wallet_descriptor(&change_descriptor)?;
-                internal_keymap.extend(params.change_descriptor_keymap);
-                let change_signers = Arc::new(SignersContainer::build(
-                    internal_keymap,
-                    &change_descriptor,
-                    &secp,
-                ));
-                (Some(change_descriptor), change_signers)
+                Some(change_descriptor)
             }
-            None => (None, Arc::new(SignersContainer::new())),
+            None => None,
         };
 
         let locked_outpoints = HashSet::new();
@@ -391,8 +374,6 @@ impl Wallet {
         )?;
 
         Ok(Wallet {
-            signers,
-            change_signers,
             network,
             chain,
             tx_graph,
@@ -404,12 +385,9 @@ impl Wallet {
 
     /// Build [`Wallet`] by loading from persistence or [`ChangeSet`].
     ///
-    /// Note that descriptor secret keys are not persisted to the db. The recommended signing
-    /// flow is to keep signing keys outside the wallet and pass them to [`bitcoin::Psbt::sign`]
-    /// with [`Wallet::secp_ctx`].
-    /// [`Wallet::sign_with_signers`] supports caller-owned [`SignersContainer`]s while the
-    /// [`signer`] module is phased out.
-    /// You can check the wallet's descriptors are what you expect with [`LoadParams::descriptor`].
+    /// Use [`LoadParams::descriptor`] to check that the loaded descriptors are what you expect.
+    /// Secret keys are never persisted, and secret keys in a descriptor passed to
+    /// [`LoadParams::descriptor`] are discarded.
     ///
     /// # Synopsis
     ///
@@ -484,21 +462,16 @@ impl Wallet {
             .descriptor
             .ok_or(LoadError::MissingDescriptor(KeychainKind::External))?;
         check_wallet_descriptor(&descriptor).map_err(LoadError::Descriptor)?;
-        let mut external_keymap = params.descriptor_keymap;
 
         if let Some(expected) = params.check_descriptor {
             if let Some(make_desc) = expected {
-                let (exp_desc, keymap) =
-                    make_desc(&secp, network_kind).map_err(LoadError::Descriptor)?;
+                let exp_desc = make_desc(&secp, network_kind).map_err(LoadError::Descriptor)?;
                 if descriptor.descriptor_id() != exp_desc.descriptor_id() {
                     return Err(LoadError::Mismatch(LoadMismatch::Descriptor {
                         keychain: KeychainKind::External,
                         loaded: Some(Box::new(descriptor)),
                         expected: Some(Box::new(exp_desc)),
                     }));
-                }
-                if params.extract_keys {
-                    external_keymap.extend(keymap);
                 }
             } else {
                 return Err(LoadError::Mismatch(LoadMismatch::Descriptor {
@@ -508,19 +481,15 @@ impl Wallet {
                 }));
             }
         }
-        let signers = Arc::new(SignersContainer::build(external_keymap, &descriptor, &secp));
 
         let mut change_descriptor = None;
-        let mut internal_keymap = params.change_descriptor_keymap;
 
         match (changeset.change_descriptor, params.check_change_descriptor) {
-            // Empty signer.
             (None, None) => {}
             (None, Some(expect)) => {
                 // Expected descriptor, but none is loaded.
                 if let Some(make_desc) = expect {
-                    let (exp_desc, _) =
-                        make_desc(&secp, network_kind).map_err(LoadError::Descriptor)?;
+                    let exp_desc = make_desc(&secp, network_kind).map_err(LoadError::Descriptor)?;
                     return Err(LoadError::Mismatch(LoadMismatch::Descriptor {
                         keychain: KeychainKind::Internal,
                         loaded: None,
@@ -545,8 +514,7 @@ impl Wallet {
                 // Parameters must match.
                 Some(make_desc) => {
                     check_wallet_descriptor(&desc).map_err(LoadError::Descriptor)?;
-                    let (exp_desc, keymap) =
-                        make_desc(&secp, network_kind).map_err(LoadError::Descriptor)?;
+                    let exp_desc = make_desc(&secp, network_kind).map_err(LoadError::Descriptor)?;
                     if desc.descriptor_id() != exp_desc.descriptor_id() {
                         return Err(LoadError::Mismatch(LoadMismatch::Descriptor {
                             keychain: KeychainKind::Internal,
@@ -554,22 +522,10 @@ impl Wallet {
                             expected: Some(Box::new(exp_desc)),
                         }));
                     }
-                    if params.extract_keys {
-                        internal_keymap.extend(keymap);
-                    }
                     change_descriptor = Some(desc);
                 }
             },
         }
-
-        let change_signers = match change_descriptor {
-            Some(ref change_descriptor) => Arc::new(SignersContainer::build(
-                internal_keymap,
-                change_descriptor,
-                &secp,
-            )),
-            None => Arc::new(SignersContainer::new()),
-        };
 
         // Apply locked outpoints
         let locked_outpoints = changeset.locked_outpoints.outpoints;
@@ -593,8 +549,6 @@ impl Wallet {
         .map_err(LoadError::Descriptor)?;
 
         Ok(Some(Wallet {
-            signers,
-            change_signers,
             chain,
             tx_graph,
             stage,
@@ -749,7 +703,9 @@ impl Wallet {
     ///
     /// Returns whether the given index was present and then removed from the unused set.
     pub fn mark_used(&mut self, keychain: KeychainKind, index: u32) -> bool {
-        self.tx_graph.index.mark_used(keychain, index)
+        self.tx_graph
+            .index
+            .mark_used(self.map_keychain(keychain), index)
     }
 
     /// Undoes the effect of [`mark_used`] and returns whether the `index` was inserted
@@ -761,7 +717,9 @@ impl Wallet {
     ///
     /// [`mark_used`]: Self::mark_used
     pub fn unmark_used(&mut self, keychain: KeychainKind, index: u32) -> bool {
-        self.tx_graph.index.unmark_used(keychain, index)
+        self.tx_graph
+            .index
+            .unmark_used(self.map_keychain(keychain), index)
     }
 
     /// List addresses that are revealed but unused.
@@ -945,8 +903,9 @@ impl Wallet {
     /// Calculates the fee of a given transaction. Returns [`Amount::ZERO`] if `tx` is a coinbase
     /// transaction.
     ///
-    /// To calculate the fee for a [`Transaction`] with inputs not owned by this wallet you must
-    /// manually insert the TxOut(s) into the tx graph using the [`insert_txout`] function.
+    /// To calculate the fee for a [`Transaction`] with inputs not owned by this wallet, register
+    /// any missing prevouts with [`insert_txout`] or their full parent transactions with
+    /// [`apply_update`](Self::apply_update).
     ///
     /// Note `tx` does not have to be in the graph for this to work.
     ///
@@ -976,8 +935,8 @@ impl Wallet {
 
     /// Calculate the [`FeeRate`] for a given transaction.
     ///
-    /// To calculate the fee rate for a [`Transaction`] with inputs not owned by this wallet you
-    /// must manually insert the TxOut(s) into the tx graph using the [`insert_txout`] function.
+    /// To calculate the fee rate for a [`Transaction`] with inputs not owned by this wallet,
+    /// register any missing prevouts as described in [`calculate_fee`](Self::calculate_fee).
     ///
     /// Note `tx` does not have to be in the graph for this to work.
     ///
@@ -1000,7 +959,6 @@ impl Wallet {
     /// let tx = &psbt.clone().extract_tx().expect("tx");
     /// let fee_rate = wallet.calculate_fee_rate(tx).expect("fee rate");
     /// ```
-    /// [`insert_txout`]: Self::insert_txout
     pub fn calculate_fee_rate(&self, tx: &Transaction) -> Result<FeeRate, CalculateFeeError> {
         self.calculate_fee(tx).map(|fee| fee / tx.weight())
     }
@@ -1158,88 +1116,6 @@ impl Wallet {
         )
     }
 
-    /// Add an external signer
-    ///
-    /// See [the `signer` module](signer) for an example.
-    #[deprecated(
-        since = "3.2.0",
-        note = "use your KeyMap or Xpriv with bitcoin::Psbt::sign and wallet.secp_ctx() for software signing, or use your own signer for hardware signing. If you rely on SignOptions, use Wallet::sign_with_signers with caller-owned SignersContainers."
-    )]
-    pub fn add_signer(
-        &mut self,
-        keychain: KeychainKind,
-        ordering: SignerOrdering,
-        signer: Arc<dyn TransactionSigner>,
-    ) {
-        let signers = match keychain {
-            KeychainKind::External => Arc::make_mut(&mut self.signers),
-            KeychainKind::Internal => Arc::make_mut(&mut self.change_signers),
-        };
-
-        signers.add_external(signer.id(&self.secp), ordering, signer);
-    }
-
-    /// Set the keymap for a given keychain.
-    ///
-    /// Note this does nothing if the given keychain has no descriptor because we won't
-    /// know the context (segwit, taproot, etc) in which to create signatures.
-    #[deprecated(
-        since = "3.2.0",
-        note = "use your KeyMap or Xpriv with bitcoin::Psbt::sign and wallet.secp_ctx() for software signing, or use your own signer for hardware signing. If you rely on SignOptions, use Wallet::sign_with_signers with caller-owned SignersContainers."
-    )]
-    pub fn set_keymap(&mut self, keychain: KeychainKind, keymap: KeyMap) {
-        let wallet_signers = match keychain {
-            KeychainKind::External => Arc::make_mut(&mut self.signers),
-            KeychainKind::Internal => Arc::make_mut(&mut self.change_signers),
-        };
-        if let Some(descriptor) = self.tx_graph.index.get_descriptor(keychain) {
-            *wallet_signers = SignersContainer::build(keymap, descriptor, &self.secp)
-        }
-    }
-
-    /// Set the keymap for each keychain.
-    #[deprecated(
-        since = "3.2.0",
-        note = "use your KeyMap or Xpriv with bitcoin::Psbt::sign and wallet.secp_ctx() for software signing, or use your own signer for hardware signing. If you rely on SignOptions, use Wallet::sign_with_signers with caller-owned SignersContainers."
-    )]
-    #[allow(deprecated)]
-    pub fn set_keymaps(&mut self, keymaps: impl IntoIterator<Item = (KeychainKind, KeyMap)>) {
-        for (keychain, keymap) in keymaps {
-            self.set_keymap(keychain, keymap);
-        }
-    }
-
-    /// Get the signers
-    ///
-    /// ## Example
-    ///
-    /// ```
-    /// # use bdk_wallet::{Wallet, KeychainKind};
-    /// # use bdk_wallet::bitcoin::Network;
-    /// let descriptor = "wpkh(tprv8ZgxMBicQKsPe73PBRSmNbTfbcsZnwWhz5eVmhHpi31HW29Z7mc9B4cWGRQzopNUzZUT391DeDJxL2PefNunWyLgqCKRMDkU1s2s8bAfoSk/84'/1'/0'/0/*)";
-    /// let change_descriptor = "wpkh(tprv8ZgxMBicQKsPe73PBRSmNbTfbcsZnwWhz5eVmhHpi31HW29Z7mc9B4cWGRQzopNUzZUT391DeDJxL2PefNunWyLgqCKRMDkU1s2s8bAfoSk/84'/1'/0'/1/*)";
-    /// let wallet = Wallet::create(descriptor, change_descriptor)
-    ///     .network(Network::Testnet)
-    ///     .create_wallet_no_persist()?;
-    /// #[allow(deprecated)]
-    /// for secret_key in wallet.get_signers(KeychainKind::External).signers().iter().filter_map(|s| s.descriptor_secret_key()) {
-    ///     // secret_key: tprv8ZgxMBicQKsPe73PBRSmNbTfbcsZnwWhz5eVmhHpi31HW29Z7mc9B4cWGRQzopNUzZUT391DeDJxL2PefNunWyLgqCKRMDkU1s2s8bAfoSk/84'/0'/0'/0/*
-    ///     println!("secret_key: {}", secret_key);
-    /// }
-    ///
-    /// Ok::<(), Box<dyn core::error::Error>>(())
-    /// ```
-    #[deprecated(
-        since = "3.2.0",
-        note = "the Wallet is being phased out as a key store; keep your own KeyMap or Xpriv instead. If you rely on SignOptions, use Wallet::sign_with_signers with caller-owned SignersContainers."
-    )]
-    pub fn get_signers(&self, keychain: KeychainKind) -> Arc<SignersContainer> {
-        match keychain {
-            KeychainKind::External => Arc::clone(&self.signers),
-            KeychainKind::Internal => Arc::clone(&self.change_signers),
-        }
-    }
-
     /// Start building a transaction.
     ///
     /// This returns a blank [`TxBuilder`] from which you can specify the parameters for the
@@ -1285,74 +1161,22 @@ impl Wallet {
     ) -> Result<Psbt, CreateTxError> {
         let requirements = match params.condition {
             Some(condition) => condition,
-            // Fall back to deriving the condition from the deprecated policy paths, to be removed
-            // along with `TxBuilder::policy_path`. The wallet-owned signers are required here:
-            // policy node ids depend on them, so the paths only match policies extracted with the
-            // very same signers as `Wallet::policies` uses.
             None => {
                 let keychains: BTreeMap<_, _> = self.tx_graph.index.keychains().collect();
-                let external_descriptor =
-                    keychains.get(&KeychainKind::External).expect("must exist");
-                let internal_descriptor = keychains.get(&KeychainKind::Internal);
+                let mut requirements = Condition::default();
 
-                let external_policy = external_descriptor
-                    .extract_policy(&self.signers, BuildSatisfaction::None, &self.secp)?
-                    .unwrap();
-                let internal_policy = internal_descriptor
-                    .map(|desc| {
-                        Ok::<_, CreateTxError>(
-                            desc.extract_policy(
-                                &self.change_signers,
-                                BuildSatisfaction::None,
-                                &self.secp,
-                            )?
-                            .unwrap(),
-                        )
-                    })
-                    .transpose()?;
-
-                // The policy allows spending external outputs, but it requires a policy path that
-                // hasn't been provided
-                if params.change_policy != tx_builder::ChangeSpendPolicy::OnlyChange
-                    && external_policy.requires_path()
-                    && params.external_policy_path.is_none()
-                {
-                    return Err(CreateTxError::SpendingPolicyRequired(
-                        KeychainKind::External,
-                    ));
+                for keychain in [KeychainKind::External, KeychainKind::Internal] {
+                    let Some(descriptor) = keychains.get(&keychain) else {
+                        continue;
+                    };
+                    let condition = descriptor
+                        .lift()
+                        .ok()
+                        .and_then(|policy| timelock_condition(&policy))
+                        .ok_or(CreateTxError::SpendingPolicyRequired(keychain))?;
+                    requirements = requirements.merge(&condition)?;
                 }
-                // Same for the internal_policy path
-                if let Some(internal_policy) = &internal_policy {
-                    if params.change_policy != tx_builder::ChangeSpendPolicy::ChangeForbidden
-                        && internal_policy.requires_path()
-                        && params.internal_policy_path.is_none()
-                    {
-                        return Err(CreateTxError::SpendingPolicyRequired(
-                            KeychainKind::Internal,
-                        ));
-                    }
-                }
-
-                let external_requirements = external_policy.get_condition(
-                    params
-                        .external_policy_path
-                        .as_ref()
-                        .unwrap_or(&BTreeMap::new()),
-                )?;
-                let internal_requirements = internal_policy
-                    .map(|policy| {
-                        Ok::<_, CreateTxError>(
-                            policy.get_condition(
-                                params
-                                    .internal_policy_path
-                                    .as_ref()
-                                    .unwrap_or(&BTreeMap::new()),
-                            )?,
-                        )
-                    })
-                    .transpose()?;
-
-                external_requirements.merge(&internal_requirements.unwrap_or_default())?
+                requirements
             }
         };
 
@@ -1505,6 +1329,12 @@ impl Wallet {
             }
         };
 
+        let satisfaction_by_outpoint: HashMap<OutPoint, InputSatisfaction> = required_utxos
+            .iter()
+            .chain(optional_utxos.iter())
+            .map(|weighted| (weighted.utxo.outpoint(), self.input_satisfaction(weighted)))
+            .collect();
+
         // Get drain script.
         let mut drain_index = Option::<(KeychainKind, u32)>::None;
         let drain_script = match params.drain_to {
@@ -1599,6 +1429,18 @@ impl Wallet {
         // Sort inputs/outputs according to the chosen algorithm.
         params.ordering.sort_tx_with_aux_rand(&mut tx, rng);
 
+        // Reject transactions that would exceed the standardness weight limit once signed.
+        // `tx.weight()` is the unsigned weight (empty witnesses). Each input contributes the
+        // satisfaction weight tracked on its selection candidate, including foreign UTXOs.
+        let satisfactions = tx.input.iter().map(|txin| {
+            satisfaction_by_outpoint
+                .get(&txin.previous_output)
+                .copied()
+                .unwrap_or_else(|| self.satisfaction_for_outpoint(txin.previous_output))
+        });
+        check_max_standard_tx_weight(&tx, satisfactions)
+            .map_err(|(weight, limit)| CreateTxError::TxWeightLimitExceeded { weight, limit })?;
+
         let psbt = self.complete_transaction(tx, coin_selection.selected, params)?;
 
         // Recording changes to the change keychain.
@@ -1620,10 +1462,25 @@ impl Wallet {
     /// *replace by fee* (RBF). If the transaction can be fee bumped then it returns a [`TxBuilder`]
     /// pre-populated with the inputs and outputs of the original transaction.
     ///
-    /// ## Example
+    /// # Foreign inputs
     ///
-    /// ```no_run
-    /// # // TODO: remove norun -- bumping fee seems to need the tx in the wallet database first.
+    /// This method reconstructs foreign PSBT inputs from the wallet's transaction graph. Data
+    /// passed to [`TxBuilder::add_foreign_utxo`](tx_builder::TxBuilder::add_foreign_utxo) when
+    /// building the original transaction is not stored in that graph automatically.
+    /// Before calling this method, register each foreign output with [`Self::insert_txout`] or
+    /// its full parent transaction with [`Self::apply_update`]:
+    ///
+    /// - Legacy and P2SH inputs require the full parent transaction. With only the output
+    ///   registered, this method returns [`BuildFeeBumpError::TransactionNotFound`].
+    /// - Native segwit inputs, including Taproot, need only the output to construct the builder.
+    ///   However, for non-Taproot inputs, [`TxBuilder::finish`](tx_builder::TxBuilder::finish)
+    ///   returns [`CreateTxError::MissingNonWitnessUtxo`] unless the full parent was also
+    ///   registered or [`TxBuilder::only_witness_utxo`](tx_builder::TxBuilder::only_witness_utxo)
+    ///   is set on the returned builder.
+    ///
+    /// # Example
+    ///
+    /// ```
     /// # use std::str::FromStr;
     /// # use bitcoin::*;
     /// # use bdk_wallet::*;
@@ -1645,8 +1502,9 @@ impl Wallet {
     ///     builder.finish()?
     /// };
     /// psbt.sign(&signer, wallet.secp_ctx()).map_err(|(_, e)| Error::msg(format!("{e:?}")))?;
-    /// wallet.finalize_psbt(&mut psbt, SignOptions::default())?;
+    /// wallet.finalize_psbt(&mut psbt)?;
     /// let tx = psbt.clone().extract_tx().expect("tx");
+    /// # bdk_wallet::test_utils::insert_tx(&mut wallet, tx.clone());
     /// // broadcast tx but it's taking too long to confirm so we want to bump the fee
     /// let mut psbt =  {
     ///     let mut builder = wallet.build_fee_bump(tx.compute_txid())?;
@@ -1656,7 +1514,7 @@ impl Wallet {
     /// };
     ///
     /// psbt.sign(&signer, wallet.secp_ctx()).map_err(|(_, e)| Error::msg(format!("{e:?}")))?;
-    /// wallet.finalize_psbt(&mut psbt, SignOptions::default())?;
+    /// wallet.finalize_psbt(&mut psbt)?;
     /// let fee_bumped_tx = psbt.extract_tx();
     /// // broadcast fee_bumped_tx to replace original
     /// # Ok::<(), anyhow::Error>(())
@@ -1735,25 +1593,32 @@ impl Wallet {
                             }),
                         })
                     }
-                    None => Ok(WeightedUtxo {
-                        satisfaction_weight: Weight::from_wu_usize(
-                            serialize(&txin.script_sig).len() * 4 + serialize(&txin.witness).len(),
-                        ),
-                        utxo: Utxo::Foreign {
-                            outpoint,
-                            sequence: txin.sequence,
-                            psbt_input: Box::new(psbt::Input {
-                                witness_utxo: prev_txout
-                                    .script_pubkey
-                                    .witness_version()
-                                    .map(|_| prev_txout),
-                                non_witness_utxo: tx_graph
-                                    .get_tx(outpoint.txid)
-                                    .map(|tx| tx.as_ref().clone()),
-                                ..Default::default()
-                            }),
-                        },
-                    }),
+                    None => {
+                        let witness_utxo = prev_txout
+                            .script_pubkey
+                            .witness_version()
+                            .map(|_| prev_txout);
+                        let non_witness_utxo =
+                            tx_graph.get_tx(outpoint.txid).map(|tx| tx.as_ref().clone());
+                        if witness_utxo.is_none() && non_witness_utxo.is_none() {
+                            return Err(BuildFeeBumpError::TransactionNotFound(outpoint.txid));
+                        }
+                        Ok(WeightedUtxo {
+                            satisfaction_weight: Weight::from_wu_usize(
+                                serialize(&txin.script_sig).len() * 4
+                                    + serialize(&txin.witness).len(),
+                            ),
+                            utxo: Utxo::Foreign {
+                                outpoint,
+                                sequence: txin.sequence,
+                                psbt_input: Box::new(psbt::Input {
+                                    witness_utxo,
+                                    non_witness_utxo,
+                                    ..Default::default()
+                                }),
+                            },
+                        })
+                    }
                 }
             })
             .collect::<Result<_, _>>()?;
@@ -1797,181 +1662,6 @@ impl Wallet {
         })
     }
 
-    /// Sign a transaction with all the wallet's signers, in the order specified by every signer's
-    /// [`SignerOrdering`]. This function returns the `Result` type with an encapsulated `bool` that
-    /// has the value true if the PSBT was finalized, or false otherwise.
-    ///
-    /// ## Example
-    ///
-    /// ```
-    /// # use std::str::FromStr;
-    /// # use bitcoin::*;
-    /// # use bdk_wallet::*;
-    /// # use bdk_wallet::ChangeSet;
-    /// # use bdk_wallet::error::CreateTxError;
-    /// # let descriptor = "wpkh(tpubD6NzVbkrYhZ4Xferm7Pz4VnjdcDPFyjVu5K4iZXQ4pVN8Cks4pHVowTBXBKRhX64pkRyJZJN5xAKj4UDNnLPb5p2sSKXhewoYx5GbTdUFWq/*)";
-    /// # let mut wallet = doctest_wallet!();
-    /// # let to_address = Address::from_str("2N4eQYCbKUHCCTUjBJeHcJp9ok6J2GZsTDt").unwrap().assume_checked();
-    /// let mut psbt = {
-    ///     let mut builder = wallet.build_tx();
-    ///     builder.add_recipient(to_address.script_pubkey(), Amount::from_sat(50_000));
-    ///     builder.finish()?
-    /// };
-    /// #[allow(deprecated)]
-    /// let finalized = wallet.sign(&mut psbt, SignOptions::default())?;
-    /// assert!(finalized, "we should have signed all the inputs");
-    /// # Ok::<(),anyhow::Error>(())
-    /// ```
-    #[deprecated(
-        since = "3.2.0",
-        note = "use your KeyMap or Xpriv with bitcoin::Psbt::sign and wallet.secp_ctx() for software signing, or use your own signer for hardware signing. If you rely on SignOptions, use Wallet::sign_with_signers with caller-owned SignersContainers."
-    )]
-    pub fn sign(&self, psbt: &mut Psbt, sign_options: SignOptions) -> Result<bool, SignerError> {
-        self.sign_with_signers(
-            psbt,
-            &[self.signers.as_ref(), self.change_signers.as_ref()],
-            sign_options,
-        )
-    }
-
-    /// Sign a transaction with the provided signer containers.
-    ///
-    /// Signer containers are processed in the order provided. Signers inside each container are
-    /// processed according to their [`SignerOrdering`].
-    ///
-    /// The [`SignOptions`] can be used to tweak the behavior of the software signers, and the way
-    /// the transaction is finalized at the end. Note that it can't be guaranteed that *every*
-    /// signer will follow the options, but the "software signers" (WIF keys and `xprv`) defined
-    /// in this library will.
-    ///
-    /// Returns true if the PSBT was finalized, or false otherwise.
-    ///
-    /// ## Example
-    ///
-    /// ```
-    /// # use bdk_wallet::*;
-    /// # use bdk_wallet::bitcoin::*;
-    /// # use bdk_wallet::bitcoin::{NetworkKind, secp256k1::Secp256k1};
-    /// # use bdk_wallet::descriptor::IntoWalletDescriptor;
-    /// # use bdk_wallet::signer::SignersContainer;
-    /// # let mut wallet = doctest_wallet!();
-    /// let signer_descriptor = "tr([73c5da0a/86'/0'/0']tprv8fMn4hSKPRC1oaCPqxDb1JWtgkpeiQvZhsr8W2xuy3GEMkzoArcAWTfJxYb6Wj8XNNDWEjfYKK4wGQXh3ZUXhDF2NcnsALpWTeSwarJt7Vc/0/*)";
-    /// let secp = Secp256k1::new();
-    /// let (_, keymap) = signer_descriptor
-    ///     .into_wallet_descriptor(&secp, NetworkKind::Test)
-    ///     .unwrap();
-    /// let external_signers = SignersContainer::build(
-    ///     keymap,
-    ///     wallet.public_descriptor(KeychainKind::External),
-    ///     wallet.secp_ctx(),
-    /// );
-    ///
-    /// let to_address = wallet.next_unused_address(KeychainKind::External).address;
-    /// let mut psbt = {
-    ///     let mut builder = wallet.build_tx();
-    ///     builder.drain_to(to_address.script_pubkey()).drain_wallet();
-    ///     builder.finish()?
-    /// };
-    ///
-    /// let finalized = wallet.sign_with_signers(
-    ///     &mut psbt,
-    ///     &[&external_signers],
-    ///     SignOptions::default(),
-    /// )?;
-    /// assert!(finalized);
-    /// # Ok::<(), anyhow::Error>(())
-    /// ```
-    pub fn sign_with_signers(
-        &self,
-        psbt: &mut Psbt,
-        signers: &[&SignersContainer],
-        sign_options: SignOptions,
-    ) -> Result<bool, SignerError> {
-        // This adds all the PSBT metadata for the inputs, which will help us later figure out how
-        // to derive our keys.
-        self.update_psbt_with_descriptor(psbt)
-            .map_err(SignerError::MiniscriptPsbt)?;
-
-        if !sign_options.trust_witness_utxo {
-            let inputs = psbt.inputs.iter().zip(psbt.unsigned_tx.input.iter());
-            let all_taproot = inputs
-                .clone()
-                .all(|(input, txin)| self.is_verified_taproot_input(input, txin.previous_output));
-
-            if !all_taproot {
-                for (input, txin) in inputs {
-                    if input.non_witness_utxo.is_none() {
-                        return Err(SignerError::MissingNonWitnessUtxo);
-                    }
-                    if validated_non_witness_prevout(input, txin.previous_output).is_none() {
-                        return Err(SignerError::InvalidNonWitnessUtxo);
-                    }
-                }
-            }
-        }
-
-        // If the user hasn't explicitly opted-in, refuse to sign the transaction unless every input
-        // is using `SIGHASH_ALL` or `SIGHASH_DEFAULT` for Taproot.
-        if !sign_options.allow_all_sighashes
-            && !psbt.inputs.iter().all(|i| {
-                i.sighash_type.is_none()
-                    || i.sighash_type == Some(EcdsaSighashType::All.into())
-                    || i.sighash_type == Some(TapSighashType::All.into())
-                    || i.sighash_type == Some(TapSighashType::Default.into())
-            })
-        {
-            return Err(SignerError::NonStandardSighash);
-        }
-
-        for signer in signers.iter().flat_map(|container| container.signers()) {
-            signer.sign_transaction(psbt, &sign_options, &self.secp)?;
-        }
-
-        // Attempt to finalize.
-        if sign_options.try_finalize {
-            self.finalize_psbt(psbt, sign_options)
-        } else {
-            Ok(false)
-        }
-    }
-
-    /// Whether this outpoint is a verified p2tr.
-    ///
-    /// `witness_utxo` scriptPubKey is unauthenticated; trusting it would skip the prev-tx check.
-    fn is_verified_taproot_input(&self, input: &psbt::Input, outpoint: OutPoint) -> bool {
-        if let Some(prev_tx) = self.tx_graph.graph().get_tx(outpoint.txid) {
-            return prev_tx
-                .output
-                .get(outpoint.vout as usize)
-                .is_some_and(|prevout| prevout.script_pubkey.is_p2tr());
-        }
-        validated_non_witness_prevout(input, outpoint)
-            .is_some_and(|prevout| prevout.script_pubkey.is_p2tr())
-    }
-
-    /// Return the spending policies for the wallet's descriptor.
-    ///
-    /// Use `wallet.public_descriptor(keychain).extract_policy(signers, BuildSatisfaction::None,
-    /// wallet.secp_ctx())` with caller-owned signers instead. For transaction building, derive a
-    /// [`Condition`](crate::descriptor::Condition) via [`Policy::get_condition`] and pass it to
-    /// [`TxBuilder::set_condition`](tx_builder::TxBuilder::set_condition).
-    #[deprecated(
-        since = "3.2.0",
-        note = "use wallet.public_descriptor(keychain).extract_policy(signers, BuildSatisfaction::None, wallet.secp_ctx()) with caller-owned signers; for tx building, Policy::get_condition then TxBuilder::set_condition"
-    )]
-    pub fn policies(&self, keychain: KeychainKind) -> Result<Option<Policy>, DescriptorError> {
-        let signers = match keychain {
-            KeychainKind::External => &self.signers,
-            KeychainKind::Internal => &self.change_signers,
-        };
-
-        self.public_descriptor(keychain).extract_policy(
-            signers,
-            BuildSatisfaction::None,
-            &self.secp,
-        )
-    }
-
     /// Returns the descriptor used to create addresses for a particular `keychain`.
     ///
     /// It's the "public" version of the wallet's descriptor, meaning a new descriptor that has
@@ -1992,52 +1682,9 @@ impl Wallet {
     ///
     /// Returns `true` if the PSBT could be finalized, and `false` otherwise.
     ///
-    /// The [`SignOptions`] can be used to tweak the behavior of the finalizer.
-    pub fn finalize_psbt(
-        &self,
-        psbt: &mut Psbt,
-        sign_options: SignOptions,
-    ) -> Result<bool, SignerError> {
-        let tx = &psbt.unsigned_tx;
-        let chain_tip = self.chain.tip().block_id();
-        let prev_txids = tx
-            .input
-            .iter()
-            .map(|txin| txin.previous_output.txid)
-            .collect::<HashSet<Txid>>();
-        let confirmation_heights = self
-            .tx_graph
-            .graph()
-            .list_canonical_txs(&self.chain, chain_tip, CanonicalizationParams::default())
-            .filter(|canon_tx| prev_txids.contains(&canon_tx.tx_node.txid))
-            // This is for a small performance gain. Although `.filter` filters out excess txs, it
-            // will still consume the internal `CanonicalIter` entirely. Having a `.take` here
-            // allows us to stop further unnecessary canonicalization.
-            .take(prev_txids.len())
-            .map(|canon_tx| {
-                let txid = canon_tx.tx_node.txid;
-                match canon_tx.chain_position {
-                    ChainPosition::Confirmed { anchor, .. } => (txid, anchor.block_id.height),
-                    ChainPosition::Unconfirmed { .. } => (txid, u32::MAX),
-                }
-            })
-            .collect::<HashMap<Txid, u32>>();
-        let current_height = sign_options
-            .assume_height
-            .unwrap_or_else(|| self.chain.tip().height());
-
-        Ok(self
-            .try_finalize_psbt_with(
-                psbt,
-                Some(current_height),
-                |_, input| {
-                    confirmation_heights
-                        .get(&input.previous_output.txid)
-                        .copied()
-                },
-                true,
-            )?
-            .is_finalized())
+    /// Timelocks are checked against the PSBT's `nLockTime` and `nSequence`.
+    pub fn finalize_psbt(&self, psbt: &mut Psbt) -> Result<bool, IndexOutOfBoundsError> {
+        Ok(self.try_finalize_psbt_with(psbt, true)?.is_finalized())
     }
 
     /// Attempt to finalize each input of a PSBT and return per-input finalization results.
@@ -2055,19 +1702,14 @@ impl Wallet {
         &self,
         psbt: &mut Psbt,
     ) -> Result<FinalizePsbtOutcome, IndexOutOfBoundsError> {
-        self.try_finalize_psbt_with(psbt, None, |_, _| None, false)
+        self.try_finalize_psbt_with(psbt, false)
     }
 
-    fn try_finalize_psbt_with<F>(
+    fn try_finalize_psbt_with(
         &self,
         psbt: &mut Psbt,
-        current_height: Option<u32>,
-        mut confirmation_height_for_input: F,
         clear_output_derivations: bool,
-    ) -> Result<FinalizePsbtOutcome, IndexOutOfBoundsError>
-    where
-        F: FnMut(usize, &bitcoin::TxIn) -> Option<u32>,
-    {
+    ) -> Result<FinalizePsbtOutcome, IndexOutOfBoundsError> {
         let tx = &psbt.unsigned_tx;
         if psbt.inputs.len() < tx.input.len() {
             return Err(IndexOutOfBoundsError::new(
@@ -2078,7 +1720,7 @@ impl Wallet {
 
         let mut outcomes = BTreeMap::new();
 
-        for (n, input) in tx.input.iter().enumerate() {
+        for n in 0..tx.input.len() {
             let psbt_input = &psbt
                 .inputs
                 .get(n)
@@ -2106,19 +1748,8 @@ impl Wallet {
             match desc {
                 Some(desc) => {
                     let mut tmp_input = bitcoin::TxIn::default();
-                    let satisfy_result = if let Some(current_height) = current_height {
-                        let confirmation_height = confirmation_height_for_input(n, input);
-                        desc.satisfy(
-                            &mut tmp_input,
-                            (
-                                PsbtInputSatisfier::new(psbt, n),
-                                After::new(Some(current_height), false),
-                                Older::new(Some(current_height), confirmation_height, false),
-                            ),
-                        )
-                    } else {
-                        desc.satisfy(&mut tmp_input, PsbtInputSatisfier::new(psbt, n))
-                    };
+                    let satisfy_result =
+                        desc.satisfy(&mut tmp_input, PsbtInputSatisfier::new(psbt, n));
 
                     match satisfy_result {
                         Ok(_) => {
@@ -2944,6 +2575,171 @@ impl Wallet {
             })
             .collect()
     }
+
+    /// Satisfaction of a coin-selection candidate, including foreign UTXOs.
+    ///
+    /// Local inputs use the descriptor's [`max_weight_to_satisfy`]. Foreign inputs use the weight
+    /// supplied with the UTXO. Segwit (native or nested) is recorded separately so the standardness
+    /// check can apply BIP 141 witness overhead.
+    ///
+    /// [`max_weight_to_satisfy`]: miniscript::Descriptor::max_weight_to_satisfy
+    fn input_satisfaction(&self, weighted: &WeightedUtxo) -> InputSatisfaction {
+        let segwit = match &weighted.utxo {
+            Utxo::Local(local) => self.descriptor_spends_with_witness(local.keychain),
+            Utxo::Foreign { psbt_input, .. } => spends_with_witness(
+                weighted.utxo.txout().script_pubkey.as_script(),
+                Some(psbt_input),
+            ),
+        };
+        InputSatisfaction {
+            weight: weighted.satisfaction_weight,
+            segwit,
+        }
+    }
+
+    /// Fallback satisfaction when an outpoint was not part of coin selection.
+    ///
+    /// Local wallet UTXOs use the descriptor's [`max_weight_to_satisfy`]. Unknown outpoints
+    /// contribute nothing.
+    ///
+    /// [`max_weight_to_satisfy`]: miniscript::Descriptor::max_weight_to_satisfy
+    fn satisfaction_for_outpoint(&self, outpoint: OutPoint) -> InputSatisfaction {
+        let Some(utxo) = self.get_utxo(outpoint) else {
+            return InputSatisfaction {
+                weight: Weight::ZERO,
+                segwit: false,
+            };
+        };
+        let weight = self
+            .public_descriptor(utxo.keychain)
+            .max_weight_to_satisfy()
+            .unwrap_or(Weight::ZERO);
+        InputSatisfaction {
+            weight,
+            segwit: self.descriptor_spends_with_witness(utxo.keychain),
+        }
+    }
+
+    /// Whether spends of this keychain serialize a witness (native or nested segwit, or taproot).
+    fn descriptor_spends_with_witness(&self, keychain: KeychainKind) -> bool {
+        let desc = self.public_descriptor(keychain);
+        desc.is_witness() || desc.is_taproot()
+    }
+}
+
+/// Extra weight of satisfying one input, and whether that satisfaction is a witness.
+///
+/// `weight` is the miniscript [`max_weight_to_satisfy`] delta: the difference between
+/// `TxIn::default().segwit_weight()` and the satisfied input. That delta does not include the
+/// 1-WU empty witness stack length already assumed by `segwit_weight`.
+///
+/// [`max_weight_to_satisfy`]: miniscript::Descriptor::max_weight_to_satisfy
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct InputSatisfaction {
+    weight: Weight,
+    /// `true` when satisfying this input serializes a witness (native segwit, nested segwit, or
+    /// taproot). Pure legacy scriptSig satisfaction is `false`.
+    segwit: bool,
+}
+
+/// Whether satisfying `script_pubkey` serializes a witness.
+///
+/// Native segwit and taproot are witness programs on the prevout. Nested segwit is a P2SH
+/// prevout whose redeem script is itself a witness program. A populated [`psbt::Input::witness_utxo`]
+/// is not evidence: a legacy prevout can carry both `non_witness_utxo` and `witness_utxo`.
+fn spends_with_witness(script_pubkey: &bitcoin::Script, psbt_input: Option<&psbt::Input>) -> bool {
+    if script_pubkey.witness_version().is_some() {
+        return true;
+    }
+    let Some(psbt_input) = psbt_input else {
+        return false;
+    };
+    // Nested segwit only. `witness_utxo` / `witness_script` / `final_script_witness` can be set on
+    // a legacy spend and must not flip this classification.
+    script_pubkey.is_p2sh()
+        && psbt_input
+            .redeem_script
+            .as_ref()
+            .is_some_and(|redeem| redeem.witness_version().is_some())
+}
+
+/// [`bdk_tx::Input`] satisfaction, using the weight already tracked on the selected input.
+///
+/// Planned inputs created from a PSBT do not report [`Input::is_segwit`] unless
+/// `final_script_witness` is set, so witness-ness comes from the prevout and, for nested segwit,
+/// the P2SH redeem script.
+#[cfg(all(bdk_wallet_unstable, feature = "bdk-tx"))]
+fn selection_input_satisfaction(input: &Input) -> InputSatisfaction {
+    let segwit = if input.plan().is_some() {
+        input.is_segwit()
+    } else {
+        spends_with_witness(
+            input.prev_txout().script_pubkey.as_script(),
+            input.psbt_input(),
+        )
+    };
+    InputSatisfaction {
+        weight: Weight::from_wu(input.satisfaction_weight()),
+        segwit,
+    }
+}
+
+/// Signed weight of an unsigned transaction.
+///
+/// `tx.weight()` is the legacy serialization (empty witnesses, no BIP 141 marker). Satisfaction
+/// weights are miniscript deltas from `TxIn::default().segwit_weight()`.
+///
+/// * Pure legacy (no witness satisfaction): overhead is 0. The delta already accounts for the
+///   scriptSig.
+/// * Any witness satisfaction: overhead is 2 WU (marker and flag) plus 1 WU per input. BIP 141
+///   writes a witness stack length for every input, and the miniscript delta assumed that byte
+///   was already present in `segwit_weight`.
+///
+/// Returns [`None`] when the sum overflows `u64`.
+fn estimated_signed_weight(
+    tx: &Transaction,
+    satisfactions: impl IntoIterator<Item = InputSatisfaction>,
+) -> Option<Weight> {
+    let (satisfaction, any_segwit) =
+        satisfactions
+            .into_iter()
+            .try_fold((Weight::ZERO, false), |(acc, any_segwit), sat| {
+                acc.checked_add(sat.weight)
+                    .map(|sum| (sum, any_segwit || sat.segwit))
+            })?;
+
+    let witness_overhead = if any_segwit {
+        // One stack-length byte per input, plus the 2-byte marker/flag.
+        // `usize` fits in `u64` on every supported target.
+        let n_inputs = tx.input.len() as u64;
+        Weight::from_wu(2).checked_add(Weight::from_wu(n_inputs))?
+    } else {
+        Weight::ZERO
+    };
+
+    tx.weight()
+        .checked_add(satisfaction)?
+        .checked_add(witness_overhead)
+}
+
+/// Estimate the signed weight of an assembled unsigned transaction and reject it when it
+/// exceeds [`bitcoin::policy::MAX_STANDARD_TX_WEIGHT`].
+///
+/// On overflow the estimated weight is reported as [`Weight::MAX`], which is above the limit, so
+/// callers surface [`CreateTxError::TxWeightLimitExceeded`] instead of panicking or wrapping.
+fn check_max_standard_tx_weight(
+    tx: &Transaction,
+    satisfactions: impl IntoIterator<Item = InputSatisfaction>,
+) -> Result<(), (Weight, Weight)> {
+    let limit = Weight::from_wu(u64::from(bitcoin::policy::MAX_STANDARD_TX_WEIGHT));
+    let Some(weight) = estimated_signed_weight(tx, satisfactions) else {
+        return Err((Weight::MAX, limit));
+    };
+    if weight > limit {
+        Err((weight, limit))
+    } else {
+        Ok(())
+    }
 }
 
 /// Methods to construct sync/full-scan requests for spk-based chain sources.
@@ -3220,7 +3016,13 @@ impl Wallet {
     /// - A manually selected input is missing from the wallet, or could not be planned
     /// - The input value is insufficient to fund the outputs
     /// - Failure to complete coin selection
+    /// - The assembled transaction exceeds [`bitcoin::policy::MAX_STANDARD_TX_WEIGHT`]
     /// - Failure to create or update the PSBT.
+    ///
+    /// # Coin selection
+    ///
+    /// Unless overridden with [`PsbtParams::coin_selection`], coins are selected with
+    /// [`SelectionStrategy::SingleRandomDraw`].
     ///
     /// # Change address
     ///
@@ -3424,6 +3226,12 @@ impl Wallet {
             )
             .map_err(CreatePsbtError::Psbt)?;
 
+        // Planned and foreign inputs are not in the wallet UTXO set, so their satisfaction
+        // weights live on the selection candidates rather than on a local descriptor.
+        let satisfactions = selection.inputs().iter().map(selection_input_satisfaction);
+        check_max_standard_tx_weight(&psbt.unsigned_tx, satisfactions)
+            .map_err(|(weight, limit)| CreatePsbtError::TxWeightLimitExceeded { weight, limit })?;
+
         // Add global xpubs.
         if params.add_global_xpubs {
             for xpub in self
@@ -3462,6 +3270,12 @@ impl Wallet {
     /// - Failure to calculate the [fee](Wallet::calculate_fee) of an original transaction
     /// - Failure to complete coin selection
     /// - Failure to create or update the PSBT.
+    ///
+    /// # Coin selection
+    ///
+    /// As with [`Wallet::create_psbt`], coins are selected with
+    /// [`SelectionStrategy::SingleRandomDraw`] unless overridden with
+    /// [`PsbtParams::coin_selection`].
     ///
     /// # Change address
     ///
@@ -3630,7 +3444,7 @@ impl Wallet {
             let err = bdk_coin_select::InsufficientFunds {
                 missing: target_amount.to_sat(),
             };
-            return Err(CreatePsbtError::InsufficientFunds(err))?;
+            Err(CreatePsbtError::InsufficientFunds(err))?;
         }
 
         let original_txs: Vec<OriginalTxStats> = direct_conflicts
@@ -4125,83 +3939,150 @@ mod test {
         assert_eq!(wallet_name, "vn4aqs37jgrerlc3");
     }
 
-    #[test]
-    #[allow(deprecated)]
-    fn test_deprecated_keymap_methods() {
-        use crate::test_utils::get_test_wpkh_and_change_desc;
+    fn p2pkh_script() -> ScriptBuf {
+        use bitcoin::hashes::Hash;
+        ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::all_zeros())
+    }
 
-        let (external_desc, internal_desc) = get_test_wpkh_and_change_desc();
-        let secp = SecpCtx::new();
-        let (external_descriptor, external_keymap) = external_desc
-            .into_wallet_descriptor(&secp, NetworkKind::Test)
-            .unwrap();
-        let (internal_descriptor, internal_keymap) = internal_desc
-            .into_wallet_descriptor(&secp, NetworkKind::Test)
-            .unwrap();
+    fn p2wpkh_script() -> ScriptBuf {
+        use bitcoin::hashes::Hash;
+        ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::all_zeros())
+    }
 
-        let assert_keymaps = |wallet: &Wallet| {
-            assert_eq!(
-                wallet
-                    .get_signers(KeychainKind::External)
-                    .as_key_map(wallet.secp_ctx()),
-                external_keymap
-            );
-            assert_eq!(
-                wallet
-                    .get_signers(KeychainKind::Internal)
-                    .as_key_map(wallet.secp_ctx()),
-                internal_keymap
-            );
-        };
+    /// Unsigned tx: `n_inputs` empty inputs and one output. Witnesses are empty, so
+    /// [`Transaction::weight`] is the legacy serialization.
+    fn unsigned_tx(n_inputs: usize, output_script: ScriptBuf) -> Transaction {
+        Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: (0..n_inputs)
+                .map(|_| bitcoin::TxIn {
+                    previous_output: OutPoint::null(),
+                    script_sig: ScriptBuf::new(),
+                    sequence: Sequence::MAX,
+                    witness: Witness::new(),
+                })
+                .collect(),
+            output: vec![TxOut {
+                value: Amount::from_sat(50_000),
+                script_pubkey: output_script,
+            }],
+        }
+    }
 
-        let wallet = Wallet::create(external_descriptor.clone(), internal_descriptor.clone())
-            .network(Network::Testnet)
-            .keymap(KeychainKind::External, external_keymap.clone())
-            .keymap(KeychainKind::Internal, internal_keymap.clone())
-            .create_wallet_no_persist()
-            .unwrap();
-        assert_keymaps(&wallet);
-
-        let mut wallet = Wallet::create(external_descriptor, internal_descriptor)
-            .network(Network::Testnet)
-            .create_wallet_no_persist()
-            .unwrap();
-        wallet.set_keymaps([
-            (KeychainKind::External, external_keymap.clone()),
-            (KeychainKind::Internal, internal_keymap.clone()),
-        ]);
-        assert_keymaps(&wallet);
+    fn sat(weight: u64, segwit: bool) -> InputSatisfaction {
+        InputSatisfaction {
+            weight: Weight::from_wu(weight),
+            segwit,
+        }
     }
 
     #[test]
-    #[allow(deprecated)]
-    fn test_deprecated_sign_matches_sign_with_signers() {
-        use crate::test_utils::get_funded_wallet_wpkh;
+    fn spends_with_witness_uses_prevout_and_redeem_script() {
+        // Native witness program, with or without PSBT metadata.
+        assert!(spends_with_witness(p2wpkh_script().as_script(), None));
 
-        let (mut wallet, _) = get_funded_wallet_wpkh();
-        let addr = wallet.next_unused_address(KeychainKind::External);
-        let mut builder = wallet.build_tx();
-        builder.drain_to(addr.script_pubkey()).drain_wallet();
-        let psbt = builder.finish().unwrap();
+        // Legacy P2PKH that carries both UTXO fields is still a legacy spend. Presence of
+        // witness_utxo used to classify this as segwit.
+        let legacy_spk = p2pkh_script();
+        let prev_tx = Transaction {
+            version: transaction::Version::TWO,
+            lock_time: absolute::LockTime::ZERO,
+            input: vec![],
+            output: vec![TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: legacy_spk.clone(),
+            }],
+        };
+        let mut final_witness = Witness::new();
+        final_witness.push([0u8; 72]);
+        final_witness.push([0u8; 33]);
+        let legacy_input = psbt::Input {
+            witness_utxo: Some(prev_tx.output[0].clone()),
+            non_witness_utxo: Some(prev_tx),
+            witness_script: Some(p2wpkh_script()),
+            final_script_witness: Some(final_witness),
+            ..Default::default()
+        };
+        assert!(!spends_with_witness(
+            legacy_spk.as_script(),
+            Some(&legacy_input)
+        ));
 
-        let mut deprecated_psbt = psbt.clone();
-        let mut signers_psbt = psbt;
+        // Nested segwit: P2SH prevout whose redeem script is a witness program.
+        let redeem = p2wpkh_script();
+        let nested_spk = ScriptBuf::new_p2sh(&redeem.script_hash());
+        let nested_input = psbt::Input {
+            redeem_script: Some(redeem),
+            witness_utxo: Some(TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: nested_spk.clone(),
+            }),
+            ..Default::default()
+        };
+        assert!(spends_with_witness(
+            nested_spk.as_script(),
+            Some(&nested_input)
+        ));
 
-        let deprecated_finalized = wallet
-            .sign(&mut deprecated_psbt, SignOptions::default())
-            .unwrap();
-        let external_signers = wallet.get_signers(KeychainKind::External);
-        let internal_signers = wallet.get_signers(KeychainKind::Internal);
-        let signers_finalized = wallet
-            .sign_with_signers(
-                &mut signers_psbt,
-                &[external_signers.as_ref(), internal_signers.as_ref()],
-                SignOptions::default(),
-            )
-            .unwrap();
+        // P2SH wrapping a legacy redeem script does not serialize a witness.
+        let legacy_redeem = p2pkh_script();
+        let legacy_p2sh = ScriptBuf::new_p2sh(&legacy_redeem.script_hash());
+        let legacy_p2sh_input = psbt::Input {
+            redeem_script: Some(legacy_redeem),
+            witness_utxo: Some(TxOut {
+                value: Amount::from_sat(100_000),
+                script_pubkey: legacy_p2sh.clone(),
+            }),
+            ..Default::default()
+        };
+        assert!(!spends_with_witness(
+            legacy_p2sh.as_script(),
+            Some(&legacy_p2sh_input)
+        ));
+    }
 
-        assert!(deprecated_finalized);
-        assert_eq!(deprecated_finalized, signers_finalized);
-        assert_eq!(deprecated_psbt, signers_psbt);
+    #[test]
+    fn signed_weight_matches_bip141_overhead() {
+        // Review table: pure legacy must not add the segwit marker. P2PKH satisfaction is the
+        // scriptSig delta (428 WU); actual signed weight is unsigned + 428.
+        let legacy = unsigned_tx(1, p2pkh_script());
+        assert_eq!(legacy.weight(), Weight::from_wu(340));
+        assert_eq!(
+            estimated_signed_weight(&legacy, [sat(428, false)]).unwrap(),
+            Weight::from_wu(768)
+        );
+
+        // Mixed: 1 P2WPKH (107 WU) + 2 P2PKH (428 WU). Overhead is 2 + K, K = 3.
+        let mixed = unsigned_tx(3, p2wpkh_script());
+        assert_eq!(mixed.weight(), Weight::from_wu(656));
+        assert_eq!(
+            estimated_signed_weight(&mixed, [sat(107, true), sat(428, false), sat(428, false)])
+                .unwrap(),
+            Weight::from_wu(1_624)
+        );
+
+        // Pure P2WPKH, K = 100. Overhead is 2 + 100; satisfaction is 107 WU each.
+        let segwit = unsigned_tx(100, p2wpkh_script());
+        assert_eq!(segwit.weight(), Weight::from_wu(16_564));
+        let satisfactions = (0..100).map(|_| sat(107, true));
+        assert_eq!(
+            estimated_signed_weight(&segwit, satisfactions).unwrap(),
+            Weight::from_wu(27_366)
+        );
+    }
+
+    #[test]
+    fn signed_weight_overflow_is_tx_weight_limit_exceeded() {
+        let tx = unsigned_tx(1, p2wpkh_script());
+        let limit = Weight::from_wu(u64::from(bitcoin::policy::MAX_STANDARD_TX_WEIGHT));
+        // Summing the satisfaction itself overflows, before the base tx weight is added.
+        let overflow =
+            check_max_standard_tx_weight(&tx, [sat(u64::MAX - 10, false), sat(100, false)]);
+        assert_eq!(overflow, Err((Weight::MAX, limit)));
+
+        // A single astronomical satisfaction plus the unsigned tx weight overflows.
+        let astronomical = check_max_standard_tx_weight(&tx, [sat(u64::MAX - 200, true)]);
+        assert_eq!(astronomical, Err((Weight::MAX, limit)));
     }
 }
